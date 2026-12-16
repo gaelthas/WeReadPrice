@@ -1,10 +1,15 @@
 {
   "manifest_version": 3,
   "name": "微信读书价格助手",
-  "version": "1.0.0",
-  "description": "在微信读书书架页面显示书籍价格",
-  "permissions": ["storage"],
-  "host_permissions": ["https://weread.qq.com/*"],
+  "version": "1.1.0",
+  "description": "在微信读书页面显示书籍价格，并支持复制阅读页插图",
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": [
+    "https://weread.qq.com/*",
+    "https://res.weread.qq.com/*",
+    "https://*.myqcloud.com/*",
+    "https://*.tencent-cloud.com/*"
+  ],
   "background": {
     "service_worker": "src/background.js"
   },

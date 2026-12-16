@@ -2,13 +2,17 @@
 // @name         WeReadPrice
 // @namespace    https://greasyfork.org/zh-CN/scripts/572301-wereadprice
 // @homepage     https://github.com/gaelthas/WeReadPrice
-// @version      1.1.3
-// @description  在微信读书书架页面显示书籍价格，并支持按推荐值/书名/作者/分类/字数/付费情况分组浏览
+// @version      1.1.4
+// @description  在微信读书书架页面显示书籍价格、按推荐值/书名/作者/分类/字数/付费情况分组浏览，并支持复制阅读页插图
 // @author       Galois
 // @match        https://weread.qq.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      weread.qq.com
+// @connect      res.weread.qq.com
+// @connect      *.myqcloud.com
+// @connect      tencent-cloud.com
+// @connect      *.tencent-cloud.com
 // @connect      cdn.jsdelivr.net
 // @run-at       document-idle
 // @license      MIT
@@ -2281,6 +2285,458 @@ document.addEventListener('visibilitychange', () => {
     }
   })();
 });
+
+// ─── 阅读页插图复制（右键 / 悬浮按钮）────────────────────────────────────────
+
+const READER_IMAGE_SELECTOR = 'img[class*="wr_readerImage"], img.s-pic, .viewer-canvas img';
+const IMG_COPY_BTN_ID = 'wrp-img-copy-btn';
+const IMG_COPY_TOAST_ID = 'wrp-img-copy-toast';
+const IMG_COPY_QUICK_ID = 'wrp-reader-copy-btn';
+
+let _imgCopyReady = false;
+let _imgCopyTarget = null;
+let _imgCopyBusy = false;
+let _imgCopyLastError = '';
+
+function isReaderPage() {
+  return /^\/web\/reader(?:\/|$)/.test(location.pathname);
+}
+
+function injectImgCopyStyles() {
+  if (document.getElementById('wrp-img-copy-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'wrp-img-copy-styles';
+  style.textContent = `
+#wrp-img-copy-btn {
+  position: fixed;
+  z-index: 2147483000;
+  display: none;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, .68);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .25);
+}
+#wrp-img-copy-btn:hover { background: rgba(0, 0, 0, .85); }
+.wrp-viewer-copy-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2147483000;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, .62);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.wrp-viewer-copy-btn:hover { background: rgba(0, 0, 0, .85); }
+#wrp-img-copy-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  transform: translateX(-50%);
+  z-index: 2147483001;
+  padding: 7px 14px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, .78);
+  color: #fff;
+  font-size: 13px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s;
+}
+#wrp-img-copy-toast.is-visible { opacity: 1; }
+#wrp-reader-copy-btn {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 2147482999;
+  display: none;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 18px;
+  background: rgba(0, 0, 0, .62);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .25);
+}
+#wrp-reader-copy-btn:hover { background: rgba(0, 0, 0, .85); }
+`;
+  document.documentElement.appendChild(style);
+}
+
+function getImgCopyButton() {
+  let btn = document.getElementById(IMG_COPY_BTN_ID);
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = IMG_COPY_BTN_ID;
+    btn.type = 'button';
+    btn.textContent = '复制插图';
+    document.documentElement.appendChild(btn);
+  }
+  return btn;
+}
+
+function showImgCopyToast(text) {
+  let toast = document.getElementById(IMG_COPY_TOAST_ID);
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = IMG_COPY_TOAST_ID;
+    document.documentElement.appendChild(toast);
+  }
+  toast.textContent = text;
+  toast.classList.add('is-visible');
+  clearTimeout(toast._wrpTimer);
+  toast._wrpTimer = setTimeout(() => toast.classList.remove('is-visible'), 1600);
+}
+
+function isLikelyIllustration(img) {
+  if (!img || img.tagName !== 'IMG') return false;
+  // 油猴沙箱里 instanceof Element 可能失效，这里只用鸭子类型判断
+  if (typeof img.closest === 'function' &&
+      img.closest('button, .viewer-toolbar, .wr_toolbar, .wr_sidebar, .wrp-img-copy-btn, .wrp-viewer-copy-btn')) {
+    return false;
+  }
+  const url = getReaderImageUrl(img);
+  if (!url || url.startsWith('data:image/svg')) return false;
+  const rect = typeof img.getBoundingClientRect === 'function'
+    ? img.getBoundingClientRect()
+    : { width: 0, height: 0 };
+  return (rect.width >= 80 && rect.height >= 60) || (img.naturalWidth || 0) >= 200;
+}
+
+function findReaderImage(el) {
+  if (!isReaderPage() || !el || typeof el.closest !== 'function') return null;
+  if (el.closest && el.closest('#wrp-img-copy-btn, #wrp-reader-copy-btn, .wrp-viewer-copy-btn')) return null;
+
+  // 从事件目标向上找几层：插图本身、包着插图的容器、或大图弹层
+  let node = el;
+  for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+    if (node.tagName === 'IMG' && isLikelyIllustration(node)) return node;
+    if (typeof node.querySelectorAll === 'function') {
+      for (const img of node.querySelectorAll('img')) {
+        if (isLikelyIllustration(img)) return img;
+      }
+    }
+  }
+  return null;
+}
+
+function findMostVisibleIllustration() {
+  let best = null;
+  let bestArea = 0;
+  for (const img of document.querySelectorAll('img')) {
+    if (!isLikelyIllustration(img)) continue;
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+    const w = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const h = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    const area = w * h;
+    if (area > bestArea) {
+      bestArea = area;
+      best = img;
+    }
+  }
+  return best;
+}
+
+function ensureQuickCopyButton() {
+  if (!isReaderPage()) return;
+  let btn = document.getElementById(IMG_COPY_QUICK_ID);
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = IMG_COPY_QUICK_ID;
+    btn.type = 'button';
+    btn.textContent = '复制插图';
+    btn.title = '复制当前页可见的插图';
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const img = findMostVisibleIllustration();
+      if (img) copyReaderImage(img);
+      else showImgCopyToast('当前页面没有可见插图');
+    }, true);
+    document.documentElement.appendChild(btn);
+  }
+  btn.style.display = 'block';
+}
+
+function getReaderImageUrl(img) {
+  const url = img.currentSrc || img.src || '';
+  if (url.startsWith('//')) return location.protocol + url;
+  return url;
+}
+
+function requestImageBlob(url) {
+  if (url.startsWith('data:image/')) {
+    return fetch(url).then((r) => {
+      if (!r.ok) throw new Error('图片读取失败');
+      return r.blob();
+    });
+  }
+
+  const fetchDirect = () => fetch(url, { mode: 'cors', credentials: 'omit' }).then((r) => {
+    if (!r.ok) throw new Error(`图片请求失败（HTTP ${r.status}）`);
+    return r.blob();
+  });
+
+  return new Promise((resolve, reject) => {
+    if (typeof GM_xmlhttpRequest !== 'function') {
+      fetchDirect().then(resolve, reject);
+      return;
+    }
+
+    let settled = false;
+    const done = (ok, value) => {
+      if (settled) return;
+      settled = true;
+      ok ? resolve(value) : reject(value);
+    };
+    // GM 可能因重定向目标不在 @connect 白名单而失败，此时退回普通 fetch
+    const fallback = (reason) => fetchDirect().then(
+      (blob) => done(true, blob),
+      (err) => done(false, new Error(reason + '，fetch 也失败：' + err.message))
+    );
+
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url,
+      responseType: 'blob',
+      timeout: 30000,
+      onload: ({ status, response, responseHeaders }) => {
+        if (status < 200 || status >= 300) {
+          fallback(`图片请求失败（HTTP ${status}）`);
+          return;
+        }
+        if (response instanceof Blob) {
+          done(true, response);
+          return;
+        }
+        if (response instanceof ArrayBuffer) {
+          const typeMatch = /content-type:\s*([^\r\n;]+)/i.exec(responseHeaders || '');
+          done(true, new Blob([response], { type: typeMatch ? typeMatch[1] : 'image/jpeg' }));
+          return;
+        }
+        fallback('图片内容不是 Blob');
+      },
+      ontimeout: () => fallback('图片请求超时'),
+      onerror: () => fallback('图片请求失败（可能是 CDN 重定向未加白名单）'),
+    });
+  });
+}
+
+async function readerBlobToPng(sourceBlob) {
+  if (sourceBlob.type === 'image/png') return sourceBlob;
+
+  let bitmap;
+  if (typeof createImageBitmap === 'function') {
+    bitmap = await createImageBitmap(sourceBlob);
+  } else {
+    bitmap = await new Promise((resolve, reject) => {
+      const img = new Image();
+      const objectUrl = URL.createObjectURL(sourceBlob);
+      img.onload = () => { URL.revokeObjectURL(objectUrl); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(objectUrl); reject(new Error('图片解码失败')); };
+      img.src = objectUrl;
+    });
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width || bitmap.naturalWidth;
+    canvas.height = bitmap.height || bitmap.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('无法创建 Canvas 2D 上下文');
+    ctx.drawImage(bitmap, 0, 0);
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (blob) => blob ? resolve(blob) : reject(new Error('图片转换为 PNG 失败')),
+        'image/png'
+      );
+    });
+  } finally {
+    if (typeof bitmap.close === 'function') bitmap.close();
+  }
+}
+
+async function copyReaderImage(img) {
+  if (!img || _imgCopyBusy) return;
+  const url = getReaderImageUrl(img);
+  if (!url) {
+    showImgCopyToast('没有找到图片地址');
+    return;
+  }
+  if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) {
+    showImgCopyToast('当前浏览器不支持复制图片');
+    return;
+  }
+
+  _imgCopyBusy = true;
+  showImgCopyToast('正在复制…');
+  try {
+    const pngPromise = requestImageBlob(url).then((blob) => {
+      if (!blob.type.startsWith('image/')) throw new Error('服务器返回的不是图片');
+      return readerBlobToPng(blob);
+    });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    showImgCopyToast('已复制插图');
+  } catch (err) {
+    _imgCopyLastError = err && err.message ? err.message : String(err);
+    console.error('[WeReadPrice] 复制插图失败', err);
+    showImgCopyToast(
+      err && err.name === 'NotAllowedError' ? '请允许剪贴板权限' : '复制失败：' + _imgCopyLastError
+    );
+  } finally {
+    _imgCopyBusy = false;
+  }
+}
+
+function positionImgCopyButton(img, btn) {
+  const rect = img.getBoundingClientRect();
+  if (rect.width < 24 || rect.height < 24) {
+    btn.style.display = 'none';
+    return;
+  }
+  // 放在图片外侧，避免按钮盖住图片导致鼠标反复进出、按钮闪烁
+  const above = rect.top - 34;
+  const top = above >= 8 ? above : rect.bottom + 6;
+  btn.style.left = Math.max(8, Math.min(rect.right - 84, window.innerWidth - 92)) + 'px';
+  btn.style.top = Math.max(8, Math.min(top, window.innerHeight - 34)) + 'px';
+  btn.style.display = 'block';
+}
+
+function ensureViewerCopyButtons() {
+  if (!isReaderPage()) return;
+  document.querySelectorAll('.viewer-canvas').forEach((viewer) => {
+    if (viewer.dataset.wrpCopy === '1' || !viewer.querySelector('img')) return;
+    viewer.dataset.wrpCopy = '1';
+    if (getComputedStyle(viewer).position === 'static') {
+      viewer.style.position = 'relative';
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'wrp-viewer-copy-btn';
+    btn.textContent = '复制插图';
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const img = viewer.querySelector('img');
+      if (img) copyReaderImage(img);
+    }, true);
+    viewer.appendChild(btn);
+  });
+}
+
+function exposeImgCopyDebug() {
+  const debug = () => ({
+    ready: _imgCopyReady,
+    path: location.pathname,
+    images: document.querySelectorAll('img').length,
+    candidates: Array.from(document.querySelectorAll('img')).filter(isLikelyIllustration).length,
+    quickButton: !!document.getElementById(IMG_COPY_QUICK_ID),
+    lastError: _imgCopyLastError,
+  });
+  window.__wrpImgCopyDebug = debug;
+  // 油猴沙箱里的 window 和页面 window 不同，页面控制台要用 unsafeWindow 才能看到
+  if (typeof unsafeWindow !== 'undefined' && unsafeWindow !== window) {
+    unsafeWindow.__wrpImgCopyDebug = debug;
+  }
+  return debug;
+}
+
+const _wrpImgCopyDebug = exposeImgCopyDebug();
+
+function setupReaderImageCopy() {
+  if (_imgCopyReady) return;
+  _imgCopyReady = true;
+  exposeImgCopyDebug();
+
+  injectImgCopyStyles();
+  const btn = getImgCopyButton();
+
+  const onContextMenu = (e) => {
+    if (e.shiftKey) return; // Shift + 右键保留浏览器原生菜单
+    const img = findReaderImage(e.target);
+    if (!img) return;
+    e.preventDefault();
+    e.stopPropagation();
+    _imgCopyTarget = img;
+    copyReaderImage(img); // 内部有 busy 锁，window/document 双监听不会重复复制
+  };
+
+  const hideCopyButton = () => {
+    btn.style.display = 'none';
+    _imgCopyTarget = null;
+  };
+
+  document.addEventListener('mouseover', (e) => {
+    const img = findReaderImage(e.target);
+    if (!img || img.closest('.viewer-canvas')) return;
+    _imgCopyTarget = img;
+    positionImgCopyButton(img, btn);
+  }, true);
+
+  // 用「指针是否还在图片/按钮附近」决定是否隐藏，避免 mouseout 抖动导致按钮闪烁
+  document.addEventListener('mousemove', (e) => {
+    if (!_imgCopyTarget || btn.style.display === 'none') return;
+    const r = _imgCopyTarget.getBoundingClientRect();
+    const pad = 12;
+    const nearImage = e.clientX >= r.left - pad && e.clientX <= r.right + pad &&
+      e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
+    if (nearImage) return;
+    const b = btn.getBoundingClientRect();
+    const nearButton = e.clientX >= b.left - 4 && e.clientX <= b.right + 4 &&
+      e.clientY >= b.top - 4 && e.clientY <= b.bottom + 4;
+    if (!nearButton) hideCopyButton();
+  }, true);
+
+  btn.addEventListener('mouseenter', () => {});
+  btn.addEventListener('mouseleave', hideCopyButton);
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (_imgCopyTarget) copyReaderImage(_imgCopyTarget);
+  }, true);
+
+  document.addEventListener('contextmenu', onContextMenu, true);
+  window.addEventListener('contextmenu', onContextMenu, true);
+
+  const onDomChange = () => {
+    ensureViewerCopyButtons();
+    ensureQuickCopyButton();
+  };
+  const observer = new MutationObserver(onDomChange);
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+  onDomChange();
+
+  const onRouteChange = () => {
+    btn.style.display = 'none';
+    _imgCopyTarget = null;
+    ensureQuickCopyButton();
+  };
+  window.addEventListener('popstate', onRouteChange);
+  window.addEventListener('hashchange', onRouteChange);
+
+  window.addEventListener('scroll', () => {
+    if (!_imgCopyTarget || !_imgCopyTarget.isConnected) {
+      btn.style.display = 'none';
+      return;
+    }
+    const rect = _imgCopyTarget.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight) btn.style.display = 'none';
+  }, true);
+
+}
+
+setupReaderImageCopy();
 
 // ─── 资产模拟器浮窗 ──────────────────────────────────────────────────────────────
 

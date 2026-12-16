@@ -256,6 +256,220 @@ init();
 window.addEventListener('popstate', init);
 window.addEventListener('hashchange', init);
 
+// ─── 阅读页插图复制（扩展版：右键 / 常驻按钮）──────────────────────────────
+
+const EXT_READER_BTN_ID = 'wrp-ext-copy-btn';
+const EXT_TOAST_ID = 'wrp-ext-toast';
+let _extCopyReady = false;
+let _extCopyBusy = false;
+
+function extIsReaderPage() {
+  return /^\/web\/reader(?:\/|$)/.test(location.pathname);
+}
+
+function extGetImageUrl(img) {
+  const url = img.currentSrc || img.src || '';
+  if (url.startsWith('//')) return location.protocol + url;
+  return url;
+}
+
+function extIsIllustration(img) {
+  if (!img || img.tagName !== 'IMG') return false;
+  if (typeof img.closest === 'function' &&
+      img.closest('button, .wr_sidebar, .viewer-toolbar, #wrp-ext-copy-btn')) {
+    return false;
+  }
+  const url = extGetImageUrl(img);
+  if (!url || url.startsWith('data:image/svg')) return false;
+  const rect = typeof img.getBoundingClientRect === 'function'
+    ? img.getBoundingClientRect()
+    : { width: 0, height: 0 };
+  return (rect.width >= 80 && rect.height >= 60) || (img.naturalWidth || 0) >= 200;
+}
+
+function extFindImage(el) {
+  if (!extIsReaderPage() || !el || typeof el.closest !== 'function') return null;
+  if (el.closest && el.closest('#wrp-ext-copy-btn')) return null;
+
+  let node = el;
+  for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+    if (node.tagName === 'IMG' && extIsIllustration(node)) return node;
+    if (typeof node.querySelectorAll === 'function') {
+      for (const img of node.querySelectorAll('img')) {
+        if (extIsIllustration(img)) return img;
+      }
+    }
+  }
+  return null;
+}
+
+function extFindVisibleImage() {
+  let best = null;
+  let bestArea = 0;
+  for (const img of document.querySelectorAll('img')) {
+    if (!extIsIllustration(img)) continue;
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+    const w = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const h = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    if (w * h > bestArea) {
+      bestArea = w * h;
+      best = img;
+    }
+  }
+  return best;
+}
+
+function extShowToast(text) {
+  let toast = document.getElementById(EXT_TOAST_ID);
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = EXT_TOAST_ID;
+    toast.style.cssText = [
+      'position:fixed', 'left:50%', 'bottom:32px', 'transform:translateX(-50%)',
+      'z-index:2147483000', 'padding:7px 14px', 'border-radius:4px',
+      'background:rgba(0,0,0,.78)', 'color:#fff', 'font-size:13px',
+      'opacity:0', 'pointer-events:none', 'transition:opacity .18s',
+    ].join(';');
+    document.documentElement.appendChild(toast);
+  }
+  toast.textContent = text;
+  toast.style.opacity = '1';
+  clearTimeout(toast._extTimer);
+  toast._extTimer = setTimeout(() => { toast.style.opacity = '0'; }, 1600);
+}
+
+function extRequestBlob(url) {
+  return new Promise((resolve, reject) => {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+      fetch(url, { mode: 'cors', credentials: 'omit' }).then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.blob();
+      }).then(resolve, reject);
+      return;
+    }
+
+    chrome.runtime.sendMessage({ type: 'FETCH_IMAGE', url }, (response) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      if (!response || !response.success) {
+        reject(new Error((response && response.error) || '图片请求失败'));
+        return;
+      }
+      const { base64, contentType } = response.data;
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      resolve(new Blob([bytes], { type: contentType }));
+    });
+  });
+}
+
+async function extBlobToPng(blob) {
+  if (blob.type === 'image/png') return blob;
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (b) => b ? resolve(b) : reject(new Error('PNG 转换失败')),
+        'image/png'
+      );
+    });
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function extCopyImage(img) {
+  if (!img || _extCopyBusy) return;
+  const url = extGetImageUrl(img);
+  if (!url) {
+    extShowToast('没有找到图片地址');
+    return;
+  }
+  if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) {
+    extShowToast('当前浏览器不支持复制图片');
+    return;
+  }
+
+  _extCopyBusy = true;
+  extShowToast('正在复制…');
+  try {
+    const pngPromise = extRequestBlob(url).then((blob) => {
+      if (!blob.type.startsWith('image/')) throw new Error('服务器返回的不是图片');
+      return extBlobToPng(blob);
+    });
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    extShowToast('已复制插图');
+  } catch (err) {
+    console.error('[WeReadPrice] 复制插图失败', err);
+    extShowToast('复制失败：' + (err.message || err));
+  } finally {
+    _extCopyBusy = false;
+  }
+}
+
+function extEnsureButton() {
+  if (!extIsReaderPage()) return;
+  let btn = document.getElementById(EXT_READER_BTN_ID);
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = EXT_READER_BTN_ID;
+    btn.type = 'button';
+    btn.textContent = '复制插图';
+    btn.title = '复制当前页可见的插图';
+    btn.style.cssText = [
+      'position:fixed', 'right:20px', 'bottom:20px', 'z-index:2147482998',
+      'padding:7px 12px', 'border:0', 'border-radius:18px',
+      'background:rgba(0,0,0,.62)', 'color:#fff', 'font-size:12px',
+      'cursor:pointer', 'box-shadow:0 2px 8px rgba(0,0,0,.25)',
+    ].join(';');
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const img = extFindVisibleImage();
+      if (img) extCopyImage(img);
+      else extShowToast('当前页面没有可见插图');
+    }, true);
+    document.documentElement.appendChild(btn);
+  }
+  btn.style.display = 'block';
+}
+
+function setupExtImageCopy() {
+  if (_extCopyReady) return;
+  _extCopyReady = true;
+
+  const onContextMenu = (e) => {
+    if (e.shiftKey) return;
+    const img = extFindImage(e.target);
+    if (!img) return;
+    e.preventDefault();
+    e.stopPropagation();
+    extCopyImage(img); // busy 锁避免 window/document 双监听重复复制
+  };
+  document.addEventListener('contextmenu', onContextMenu, true);
+  window.addEventListener('contextmenu', onContextMenu, true);
+
+  const onDomChange = () => extEnsureButton();
+  new MutationObserver(onDomChange).observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+  });
+  onDomChange();
+
+  window.addEventListener('popstate', onDomChange);
+  window.addEventListener('hashchange', onDomChange);
+}
+
+setupExtImageCopy();
+
 // ─── 导出（仅供单元测试使用）────────────────────────────────────────────────
 // 生产环境下 content script 不需要 module.exports，
 // 但测试环境（Jest/jsdom）需要通过此导出访问纯函数。
@@ -267,6 +481,9 @@ if (typeof module !== 'undefined' && module.exports) {
     injectPriceLabel,
     fetchPricesFromBackground,
     scanAndInject,
+    extIsIllustration,
+    extFindImage,
+    extFindVisibleImage,
     CARD_SELECTORS,
     PRICE_CLASS,
   };

@@ -15,7 +15,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .finally(() => clearInterval(keepAlive));
     return true;
   }
+
+  if (message.type === 'FETCH_IMAGE') {
+    fetchImageAsBase64(message.url)
+      .then(data => sendResponse({ success: true, data }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
 });
+
+async function fetchImageAsBase64(url) {
+  const resp = await fetch(url, { credentials: 'omit' });
+  if (!resp.ok) throw new Error(`图片请求失败（HTTP ${resp.status}）`);
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return {
+    base64: btoa(binary),
+    contentType: resp.headers.get('content-type') || 'image/jpeg',
+  };
+}
 
 async function fetchPrices(bookIds) {
   const result = {};
