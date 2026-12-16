@@ -256,12 +256,15 @@ init();
 window.addEventListener('popstate', init);
 window.addEventListener('hashchange', init);
 
-// ─── 阅读页插图复制（扩展版：右键 / 常驻按钮）──────────────────────────────
+// ─── 阅读页插图复制/下载（扩展版：右键 / 图片悬浮按钮）────────────────────────
 
-const EXT_READER_BTN_ID = 'wrp-ext-copy-btn';
+const EXT_IMG_COPY_BTN_ID = 'wrp-ext-img-copy-btn';
+const EXT_IMG_DOWNLOAD_BTN_ID = 'wrp-ext-img-download-btn';
 const EXT_TOAST_ID = 'wrp-ext-toast';
 let _extCopyReady = false;
 let _extCopyBusy = false;
+let _extDownloadBusy = false;
+let _extImgTarget = null;
 
 function extIsReaderPage() {
   return /^\/web\/reader(?:\/|$)/.test(location.pathname);
@@ -415,31 +418,82 @@ async function extCopyImage(img) {
   }
 }
 
-function extEnsureButton() {
-  if (!extIsReaderPage()) return;
-  let btn = document.getElementById(EXT_READER_BTN_ID);
+function extImageFileName(url, contentType) {
+  try {
+    const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
+    if (name && /\.[a-z0-9]{3,5}$/i.test(name)) return name;
+  } catch (_e) { /* 用默认文件名 */ }
+  const ext = contentType === 'image/png' ? 'png' : 'jpg';
+  return 'weread-插图-' + Date.now() + '.' + ext;
+}
+
+async function extDownloadImage(img) {
+  if (!img || _extDownloadBusy) return;
+  const url = extGetImageUrl(img);
+  if (!url) {
+    extShowToast('没有找到图片地址');
+    return;
+  }
+
+  _extDownloadBusy = true;
+  extShowToast('正在下载…');
+  try {
+    const blob = await extRequestBlob(url);
+    if (!blob.type.startsWith('image/')) throw new Error('服务器返回的不是图片');
+    const name = extImageFileName(url, blob.type);
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = name;
+    a.style.display = 'none';
+    document.documentElement.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    extShowToast('已开始下载：' + name);
+  } catch (err) {
+    console.error('[WeReadPrice] 下载插图失败', err);
+    extShowToast('下载失败：' + (err.message || err));
+  } finally {
+    _extDownloadBusy = false;
+  }
+}
+
+function extCreateFloatButton(id, text) {
+  let btn = document.getElementById(id);
   if (!btn) {
     btn = document.createElement('button');
-    btn.id = EXT_READER_BTN_ID;
+    btn.id = id;
     btn.type = 'button';
-    btn.textContent = '复制插图';
-    btn.title = '复制当前页可见的插图';
+    btn.textContent = text;
     btn.style.cssText = [
-      'position:fixed', 'right:20px', 'bottom:20px', 'z-index:2147482998',
-      'padding:7px 12px', 'border:0', 'border-radius:18px',
-      'background:rgba(0,0,0,.62)', 'color:#fff', 'font-size:12px',
-      'cursor:pointer', 'box-shadow:0 2px 8px rgba(0,0,0,.25)',
+      'position:fixed', 'z-index:2147483000', 'display:none',
+      'padding:4px 8px', 'border:0', 'border-radius:4px',
+      'background:rgba(0,0,0,.68)', 'color:#fff', 'font-size:12px',
+      'line-height:1.4', 'cursor:pointer', 'box-shadow:0 1px 4px rgba(0,0,0,.25)',
     ].join(';');
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const img = extFindVisibleImage();
-      if (img) extCopyImage(img);
-      else extShowToast('当前页面没有可见插图');
-    }, true);
     document.documentElement.appendChild(btn);
   }
-  btn.style.display = 'block';
+  return btn;
+}
+
+function extPositionButtons(img, copyBtn, downloadBtn) {
+  const rect = img.getBoundingClientRect();
+  if (rect.width < 24 || rect.height < 24) {
+    copyBtn.style.display = 'none';
+    downloadBtn.style.display = 'none';
+    return;
+  }
+  const above = rect.top - 34;
+  const top = above >= 8 ? above : rect.bottom + 6;
+  const safeTop = Math.max(8, Math.min(top, window.innerHeight - 34));
+  const left = Math.max(8, Math.min(rect.right - 156, window.innerWidth - 164));
+  downloadBtn.style.left = left + 'px';
+  copyBtn.style.left = (left + 80) + 'px';
+  downloadBtn.style.top = safeTop + 'px';
+  copyBtn.style.top = safeTop + 'px';
+  downloadBtn.style.display = 'block';
+  copyBtn.style.display = 'block';
 }
 
 function setupExtImageCopy() {
@@ -457,15 +511,60 @@ function setupExtImageCopy() {
   document.addEventListener('contextmenu', onContextMenu, true);
   window.addEventListener('contextmenu', onContextMenu, true);
 
-  const onDomChange = () => extEnsureButton();
-  new MutationObserver(onDomChange).observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
-  onDomChange();
+  const copyBtn = extCreateFloatButton(EXT_IMG_COPY_BTN_ID, '复制插图');
+  const downloadBtn = extCreateFloatButton(EXT_IMG_DOWNLOAD_BTN_ID, '下载插图');
 
-  window.addEventListener('popstate', onDomChange);
-  window.addEventListener('hashchange', onDomChange);
+  const hideButtons = () => {
+    copyBtn.style.display = 'none';
+    downloadBtn.style.display = 'none';
+    _extImgTarget = null;
+  };
+
+  document.addEventListener('mouseover', (e) => {
+    const img = extFindImage(e.target);
+    if (!img) return;
+    _extImgTarget = img;
+    extPositionButtons(img, copyBtn, downloadBtn);
+  }, true);
+
+  document.addEventListener('mousemove', (e) => {
+    if (!_extImgTarget || copyBtn.style.display === 'none') return;
+    const r = _extImgTarget.getBoundingClientRect();
+    const pad = 12;
+    const nearImage = e.clientX >= r.left - pad && e.clientX <= r.right + pad &&
+      e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
+    if (nearImage) return;
+    const isNear = (el) => {
+      const b = el.getBoundingClientRect();
+      return e.clientX >= b.left - 4 && e.clientX <= b.right + 4 &&
+        e.clientY >= b.top - 4 && e.clientY <= b.bottom + 4;
+    };
+    if (!isNear(copyBtn) && !isNear(downloadBtn)) hideButtons();
+  }, true);
+
+  [copyBtn, downloadBtn].forEach((btn, index) => {
+    btn.addEventListener('mouseenter', () => {});
+    btn.addEventListener('mouseleave', hideButtons);
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!_extImgTarget) return;
+      if (index === 0) extCopyImage(_extImgTarget);
+      else extDownloadImage(_extImgTarget);
+    }, true);
+  });
+
+  window.addEventListener('scroll', () => {
+    if (!_extImgTarget || !_extImgTarget.isConnected) {
+      hideButtons();
+      return;
+    }
+    const rect = _extImgTarget.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight) hideButtons();
+  }, true);
+
+  window.addEventListener('popstate', hideButtons);
+  window.addEventListener('hashchange', hideButtons);
 }
 
 setupExtImageCopy();
