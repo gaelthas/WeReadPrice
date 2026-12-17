@@ -2,7 +2,7 @@
 // @name         WeReadPrice
 // @namespace    https://greasyfork.org/zh-CN/scripts/572301-wereadprice
 // @homepage     https://github.com/gaelthas/WeReadPrice
-// @version      1.1.5
+// @version      1.1.6
 // @description  在微信读书书架页面显示书籍价格、按推荐值/书名/作者/分类/字数/付费情况分组浏览，并支持复制阅读页插图
 // @author       Galois
 // @match        https://weread.qq.com/*
@@ -2288,7 +2288,6 @@ document.addEventListener('visibilitychange', () => {
 
 // ─── 阅读页插图复制（右键 / 悬浮按钮）────────────────────────────────────────
 
-const READER_IMAGE_SELECTOR = 'img[class*="wr_readerImage"], img.s-pic, .viewer-canvas img';
 const IMG_COPY_BTN_ID = 'wrp-img-copy-btn';
 const IMG_DOWNLOAD_BTN_ID = 'wrp-img-download-btn';
 const IMG_COPY_TOAST_ID = 'wrp-img-copy-toast';
@@ -2427,7 +2426,7 @@ function isLikelyIllustration(img) {
   if (!img || img.tagName !== 'IMG') return false;
   // 油猴沙箱里 instanceof Element 可能失效，这里只用鸭子类型判断
   if (typeof img.closest === 'function' &&
-      img.closest('button, .viewer-toolbar, .wr_toolbar, .wr_sidebar, .wrp-img-copy-btn, .wrp-viewer-copy-btn')) {
+      img.closest('button, .viewer-toolbar, .wr_toolbar, .wr_sidebar, #wrp-img-copy-btn, #wrp-img-download-btn, .wrp-viewer-copy-btn, .wrp-viewer-download-btn')) {
     return false;
   }
   const url = getReaderImageUrl(img);
@@ -2438,18 +2437,37 @@ function isLikelyIllustration(img) {
   return (rect.width >= 80 && rect.height >= 60) || (img.naturalWidth || 0) >= 200;
 }
 
+function largestImageIn(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return null;
+  let best = null;
+  let bestArea = -1;
+  for (const img of root.querySelectorAll('img')) {
+    const rect = typeof img.getBoundingClientRect === 'function'
+      ? img.getBoundingClientRect()
+      : { width: 0, height: 0 };
+    const area = (img.naturalWidth || rect.width) * (img.naturalHeight || rect.height);
+    if (area > bestArea) {
+      bestArea = area;
+      best = img;
+    }
+  }
+  return best;
+}
+
 function findReaderImage(el) {
   if (!isReaderPage() || !el || typeof el.closest !== 'function') return null;
   if (el.closest && el.closest('#wrp-img-copy-btn, #wrp-img-download-btn, .wrp-viewer-copy-btn, .wrp-viewer-download-btn')) return null;
 
-  // 从事件目标向上找几层：插图本身、包着插图的容器、或大图弹层
-  let node = el;
-  for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
-    if (node.tagName === 'IMG' && isLikelyIllustration(node)) return node;
-    if (typeof node.querySelectorAll === 'function') {
-      for (const img of node.querySelectorAll('img')) {
-        if (isLikelyIllustration(img)) return img;
-      }
+  if (el.tagName === 'IMG') return isLikelyIllustration(el) ? el : null;
+  // 目标不是 img 时，只接受与图片范围基本重合的覆盖层，避免鼠标在正文容器上误命中同容器的插图
+  if (typeof el.querySelectorAll !== 'function') return null;
+  const targetRect = el.getBoundingClientRect();
+  for (const img of el.querySelectorAll('img')) {
+    if (!isLikelyIllustration(img)) continue;
+    const r = img.getBoundingClientRect();
+    if (Math.abs(targetRect.left - r.left) < 24 && Math.abs(targetRect.top - r.top) < 24 &&
+        Math.abs(targetRect.right - r.right) < 24 && Math.abs(targetRect.bottom - r.bottom) < 24) {
+      return img;
     }
   }
   return null;
@@ -2560,7 +2578,8 @@ async function copyReaderImage(img) {
     showImgCopyToast('没有找到图片地址');
     return;
   }
-  if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) {
+  const ClipboardItemCtor = window.ClipboardItem || (typeof ClipboardItem !== 'undefined' ? ClipboardItem : null);
+  if (!ClipboardItemCtor || !navigator.clipboard || !navigator.clipboard.write) {
     showImgCopyToast('当前浏览器不支持复制图片');
     return;
   }
@@ -2572,7 +2591,7 @@ async function copyReaderImage(img) {
       if (!blob.type.startsWith('image/')) throw new Error('服务器返回的不是图片');
       return readerBlobToPng(blob);
     });
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    await navigator.clipboard.write([new ClipboardItemCtor({ 'image/png': pngPromise })]);
     showImgCopyToast('已复制插图');
   } catch (err) {
     _imgCopyLastError = err && err.message ? err.message : String(err);
@@ -2588,7 +2607,7 @@ async function copyReaderImage(img) {
 function imageFileName(url, contentType) {
   try {
     const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
-    if (name && /\.[a-z0-9]{3,5}$/i.test(name)) return name;
+    if (name && /\.[a-z0-9]{3,5}$/i.test(name)) return name.replace(/[\\/:*?"<>|]/g, '_');
   } catch (_e) { /* 用默认文件名 */ }
   const ext = contentType === 'image/png' ? 'png' : 'jpg';
   return 'weread-插图-' + Date.now() + '.' + ext;
@@ -2663,7 +2682,7 @@ function ensureViewerCopyButtons() {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const img = viewer.querySelector('img');
+      const img = largestImageIn(viewer);
       if (img) copyReaderImage(img);
     }, true);
     viewer.appendChild(btn);
@@ -2675,7 +2694,7 @@ function ensureViewerCopyButtons() {
     downloadBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const img = viewer.querySelector('img');
+      const img = largestImageIn(viewer);
       if (img) downloadReaderImage(img);
     }, true);
     viewer.appendChild(downloadBtn);
@@ -2700,12 +2719,11 @@ function exposeImgCopyDebug() {
   return debug;
 }
 
-const _wrpImgCopyDebug = exposeImgCopyDebug();
+exposeImgCopyDebug();
 
 function setupReaderImageCopy() {
   if (_imgCopyReady) return;
   _imgCopyReady = true;
-  exposeImgCopyDebug();
 
   injectImgCopyStyles();
   const btn = getImgCopyButton();
@@ -2721,45 +2739,62 @@ function setupReaderImageCopy() {
     copyReaderImage(img); // 内部有 busy 锁，window/document 双监听不会重复复制
   };
 
+  let hideTimer = null;
+  const cancelHide = () => {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  };
   const hideCopyButton = () => {
+    cancelHide();
     btn.style.display = 'none';
     downloadBtn.style.display = 'none';
     _imgCopyTarget = null;
+  };
+  // 鼠标离开图片/按钮后给一个宽限期，避免移动到按钮途中被提前隐藏
+  const scheduleHide = () => {
+    if (hideTimer) return;
+    hideTimer = setTimeout(hideCopyButton, 350);
   };
 
   document.addEventListener('mouseover', (e) => {
     const img = findReaderImage(e.target);
     if (!img || img.closest('.viewer-canvas')) return;
+    cancelHide();
     _imgCopyTarget = img;
     positionImgButtons(img, btn, downloadBtn);
   }, true);
 
-  // 用「指针是否还在图片/按钮附近」决定是否隐藏，避免 mouseout 抖动导致按钮闪烁
+  // 用「指针是否还在图片/按钮附近」决定是否隐藏，离开后延迟 350ms 再隐藏
   document.addEventListener('mousemove', (e) => {
     if (!_imgCopyTarget || btn.style.display === 'none') return;
     const r = _imgCopyTarget.getBoundingClientRect();
-    const pad = 12;
+    const pad = 16;
     const nearImage = e.clientX >= r.left - pad && e.clientX <= r.right + pad &&
       e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
-    if (nearImage) return;
     const isNear = (el) => {
       const b = el.getBoundingClientRect();
       return e.clientX >= b.left - 4 && e.clientX <= b.right + 4 &&
         e.clientY >= b.top - 4 && e.clientY <= b.bottom + 4;
     };
-    if (!isNear(btn) && !isNear(downloadBtn)) hideCopyButton();
+    if (nearImage || isNear(btn) || isNear(downloadBtn)) {
+      cancelHide();
+    } else {
+      scheduleHide();
+    }
   }, true);
 
-  btn.addEventListener('mouseenter', () => {});
-  btn.addEventListener('mouseleave', hideCopyButton);
+  btn.addEventListener('mouseenter', cancelHide);
+  btn.addEventListener('mouseleave', scheduleHide);
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
     if (_imgCopyTarget) copyReaderImage(_imgCopyTarget);
   }, true);
 
-  downloadBtn.addEventListener('mouseenter', () => {});
-  downloadBtn.addEventListener('mouseleave', hideCopyButton);
+  downloadBtn.addEventListener('mouseenter', cancelHide);
+  downloadBtn.addEventListener('mouseleave', scheduleHide);
   downloadBtn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -2790,6 +2825,7 @@ function setupReaderImageCopy() {
     const rect = _imgCopyTarget.getBoundingClientRect();
     if (rect.bottom < 0 || rect.top > window.innerHeight) hideCopyButton();
   }, true);
+  window.addEventListener('resize', hideCopyButton);
 
 }
 

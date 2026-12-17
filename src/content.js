@@ -279,7 +279,7 @@ function extGetImageUrl(img) {
 function extIsIllustration(img) {
   if (!img || img.tagName !== 'IMG') return false;
   if (typeof img.closest === 'function' &&
-      img.closest('button, .wr_sidebar, .viewer-toolbar, #wrp-ext-copy-btn')) {
+      img.closest('button, .wr_sidebar, .viewer-toolbar, #wrp-ext-img-copy-btn, #wrp-ext-img-download-btn')) {
     return false;
   }
   const url = extGetImageUrl(img);
@@ -292,35 +292,20 @@ function extIsIllustration(img) {
 
 function extFindImage(el) {
   if (!extIsReaderPage() || !el || typeof el.closest !== 'function') return null;
-  if (el.closest && el.closest('#wrp-ext-copy-btn')) return null;
+  if (el.closest && el.closest('#wrp-ext-img-copy-btn, #wrp-ext-img-download-btn')) return null;
 
-  let node = el;
-  for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
-    if (node.tagName === 'IMG' && extIsIllustration(node)) return node;
-    if (typeof node.querySelectorAll === 'function') {
-      for (const img of node.querySelectorAll('img')) {
-        if (extIsIllustration(img)) return img;
-      }
+  if (el.tagName === 'IMG') return extIsIllustration(el) ? el : null;
+  if (typeof el.querySelectorAll !== 'function') return null;
+  const targetRect = el.getBoundingClientRect();
+  for (const img of el.querySelectorAll('img')) {
+    if (!extIsIllustration(img)) continue;
+    const r = img.getBoundingClientRect();
+    if (Math.abs(targetRect.left - r.left) < 24 && Math.abs(targetRect.top - r.top) < 24 &&
+        Math.abs(targetRect.right - r.right) < 24 && Math.abs(targetRect.bottom - r.bottom) < 24) {
+      return img;
     }
   }
   return null;
-}
-
-function extFindVisibleImage() {
-  let best = null;
-  let bestArea = 0;
-  for (const img of document.querySelectorAll('img')) {
-    if (!extIsIllustration(img)) continue;
-    const rect = img.getBoundingClientRect();
-    if (rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
-    const w = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
-    const h = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
-    if (w * h > bestArea) {
-      bestArea = w * h;
-      best = img;
-    }
-  }
-  return best;
 }
 
 function extShowToast(text) {
@@ -396,7 +381,8 @@ async function extCopyImage(img) {
     extShowToast('没有找到图片地址');
     return;
   }
-  if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) {
+  const ClipboardItemCtor = window.ClipboardItem || (typeof ClipboardItem !== 'undefined' ? ClipboardItem : null);
+  if (!ClipboardItemCtor || !navigator.clipboard || !navigator.clipboard.write) {
     extShowToast('当前浏览器不支持复制图片');
     return;
   }
@@ -408,7 +394,7 @@ async function extCopyImage(img) {
       if (!blob.type.startsWith('image/')) throw new Error('服务器返回的不是图片');
       return extBlobToPng(blob);
     });
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    await navigator.clipboard.write([new ClipboardItemCtor({ 'image/png': pngPromise })]);
     extShowToast('已复制插图');
   } catch (err) {
     console.error('[WeReadPrice] 复制插图失败', err);
@@ -421,7 +407,7 @@ async function extCopyImage(img) {
 function extImageFileName(url, contentType) {
   try {
     const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || '');
-    if (name && /\.[a-z0-9]{3,5}$/i.test(name)) return name;
+    if (name && /\.[a-z0-9]{3,5}$/i.test(name)) return name.replace(/[\\/:*?"<>|]/g, '_');
   } catch (_e) { /* 用默认文件名 */ }
   const ext = contentType === 'image/png' ? 'png' : 'jpg';
   return 'weread-插图-' + Date.now() + '.' + ext;
@@ -514,15 +500,29 @@ function setupExtImageCopy() {
   const copyBtn = extCreateFloatButton(EXT_IMG_COPY_BTN_ID, '复制插图');
   const downloadBtn = extCreateFloatButton(EXT_IMG_DOWNLOAD_BTN_ID, '下载插图');
 
+  let hideTimer = null;
+  const cancelHide = () => {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+  };
   const hideButtons = () => {
+    cancelHide();
     copyBtn.style.display = 'none';
     downloadBtn.style.display = 'none';
     _extImgTarget = null;
+  };
+  // 离开图片/按钮后延迟隐藏，避免鼠标移向按钮途中按钮消失
+  const scheduleHide = () => {
+    if (hideTimer) return;
+    hideTimer = setTimeout(hideButtons, 350);
   };
 
   document.addEventListener('mouseover', (e) => {
     const img = extFindImage(e.target);
     if (!img) return;
+    cancelHide();
     _extImgTarget = img;
     extPositionButtons(img, copyBtn, downloadBtn);
   }, true);
@@ -530,21 +530,24 @@ function setupExtImageCopy() {
   document.addEventListener('mousemove', (e) => {
     if (!_extImgTarget || copyBtn.style.display === 'none') return;
     const r = _extImgTarget.getBoundingClientRect();
-    const pad = 12;
+    const pad = 16;
     const nearImage = e.clientX >= r.left - pad && e.clientX <= r.right + pad &&
       e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
-    if (nearImage) return;
     const isNear = (el) => {
       const b = el.getBoundingClientRect();
       return e.clientX >= b.left - 4 && e.clientX <= b.right + 4 &&
         e.clientY >= b.top - 4 && e.clientY <= b.bottom + 4;
     };
-    if (!isNear(copyBtn) && !isNear(downloadBtn)) hideButtons();
+    if (nearImage || isNear(copyBtn) || isNear(downloadBtn)) {
+      cancelHide();
+    } else {
+      scheduleHide();
+    }
   }, true);
 
   [copyBtn, downloadBtn].forEach((btn, index) => {
-    btn.addEventListener('mouseenter', () => {});
-    btn.addEventListener('mouseleave', hideButtons);
+    btn.addEventListener('mouseenter', cancelHide);
+    btn.addEventListener('mouseleave', scheduleHide);
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -562,6 +565,7 @@ function setupExtImageCopy() {
     const rect = _extImgTarget.getBoundingClientRect();
     if (rect.bottom < 0 || rect.top > window.innerHeight) hideButtons();
   }, true);
+  window.addEventListener('resize', hideButtons);
 
   window.addEventListener('popstate', hideButtons);
   window.addEventListener('hashchange', hideButtons);
@@ -582,7 +586,6 @@ if (typeof module !== 'undefined' && module.exports) {
     scanAndInject,
     extIsIllustration,
     extFindImage,
-    extFindVisibleImage,
     CARD_SELECTORS,
     PRICE_CLASS,
   };
